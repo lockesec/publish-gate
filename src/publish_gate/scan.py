@@ -105,9 +105,25 @@ _BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"),
          (b"\x00\x00\xfe\xff", "utf-32"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
 
 
+def _wide(head: bytes) -> "str | None":
+    """The encoding of UTF-16/32 text that has no byte-order mark: ASCII text puts a NUL in
+    every unit but one, and nowhere else."""
+    for enc, width, text_at in (("utf-32-le", 4, 0), ("utf-32-be", 4, 3),
+                                ("utf-16-le", 2, 0), ("utf-16-be", 2, 1)):
+        units = len(head) // width
+        if units < 4:
+            continue
+        if head[text_at:units * width:width].count(0):
+            continue
+        nuls = sum(head[i:units * width:width].count(0) for i in range(width) if i != text_at)
+        if nuls >= 0.9 * units * (width - 1):
+            return enc
+    return None
+
+
 def _text(data: bytes) -> "str | None":
-    """The text of a file, or None for a binary one. UTF-16 with a byte-order mark (Windows
-    PowerShell and .reg files) is text, although it is full of NUL bytes."""
+    """The text of a file, or None for a binary one. UTF-16/32 (Windows PowerShell and .reg
+    files), with a byte-order mark or without, is text although it is full of NUL bytes."""
     for bom, enc in _BOMS:
         if data.startswith(bom):
             try:
@@ -116,15 +132,13 @@ def _text(data: bytes) -> "str | None":
                 break
     head = data[:8192]
     if b"\x00" in head:
-        # UTF-16 without a mark: ASCII text puts a NUL in every second byte and nowhere else
-        for enc, nul_at in (("utf-16-le", 1), ("utf-16-be", 0)):
-            pairs = len(head) // 2
-            if pairs >= 4 and head[nul_at::2].count(0) >= 0.9 * pairs \
-                    and head[1 - nul_at::2].count(0) == 0:
-                try:
-                    return data[:len(data) // 2 * 2].decode(enc)
-                except UnicodeDecodeError:
-                    return None
+        enc = _wide(head)
+        if enc is not None:
+            width = 4 if enc.startswith("utf-32") else 2
+            try:
+                return data[:len(data) // width * width].decode(enc)
+            except UnicodeDecodeError:
+                return None
         return None
     return data.decode("utf-8", errors="replace")
 
@@ -170,13 +184,17 @@ def _wrapped_names(line: str, nxt: str, terms: Terms) -> list:
 
 def _judge_blob(rel: str, data: bytes, terms: Terms, synthetic_dirs: set, res: Result,
                 max_bytes: int, where: "str | None" = None, link: bool = False,
-                commit: "str | None" = None) -> None:
+                commit: "str | None" = None, content: bool = True) -> None:
+    """Judge one file. ``content=False`` re-judges only what depends on the synthetic markers
+    (its class), for a blob whose content was already read."""
     rel = shown_path(rel)
     p = PurePosixPath(rel)
     label = where or rel
     fc = _file_class(p, synthetic_dirs)
     if fc:
         res.findings.append(Finding(fc, label, rel, rel, None, commit))
+    if not content:
+        return
     for cls, shown in scan_line(rel, terms, ".path"):     # the path itself can leak
         res.findings.append(Finding(cls, f"{label} (file name)", shown, rel, None, commit))
     if link:
@@ -185,15 +203,31 @@ def _judge_blob(rel: str, data: bytes, terms: Terms, synthetic_dirs: set, res: R
         _scan_text(f"{label} (symlink target)", data.decode("utf-8", errors="replace"), terms,
                    ".path", res, rel, commit)
         return
+    if len(data) > max_bytes:         # before the binary skip: a big file is never read as clean
+        raise NotEvaluable(_too_big(label, len(data), max_bytes))
     text = _text(data)
     if text is None:
         res.unscanned += 1
+        _scan_stripped(label, data, terms, res, rel, commit)
         return
-    if len(data) > max_bytes:
-        raise NotEvaluable(f"{label} is {len(data)} bytes, over --max-bytes {max_bytes}: an "
-                           "unscanned text file is not a clean one")
     res.scanned += 1
     _scan_text(label, text, terms, p.suffix.lower(), res, rel, commit)
+
+
+def _too_big(label: str, size: int, max_bytes: int) -> str:
+    return (f"{label} is {size} bytes, over --max-bytes {max_bytes}: an unscanned file is not a "
+            "clean one")
+
+
+def _scan_stripped(label: str, data: bytes, terms: Terms, res: Result, rel: str,
+                   commit: "str | None") -> None:
+    """A file skipped as binary may still hold a secret in text around its NUL bytes (one
+    stray NUL, or text with a NUL between letters). Judge a view with the NULs removed, for
+    secrets only: the file stays counted as not scanned."""
+    view = data.replace(b"\x00", b"").decode("utf-8", errors="replace")
+    tmp = Result()
+    _scan_text(f"{label} (binary, NUL bytes removed)", view, terms, ".bin", tmp, rel, commit)
+    res.findings.extend(f for f in tmp.findings if f.cls == "secret")
 
 
 def _git_env() -> dict:
@@ -302,6 +336,28 @@ def _git(root: Path, *args: str) -> bytes:
     return r.stdout
 
 
+def _sizes(root: Path, shas: list, known: dict) -> dict:
+    """Blob sizes by sha, asked of git without reading the blobs (``cat-file --batch-check``),
+    so a file over --max-bytes is refused before it is loaded."""
+    want = [s for s in dict.fromkeys(shas) if s not in known]
+    if not want:
+        return known
+    try:
+        r = subprocess.run(["git", "-C", str(root), "cat-file", "--batch-check"],
+                           input="".join(s + "\n" for s in want).encode(), capture_output=True,
+                           timeout=300, env=_git_env())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise NotEvaluable(f"git could not run ({e.__class__.__name__})") from e
+    if r.returncode != 0:
+        raise NotEvaluable(f"git cat-file failed: {r.stderr.decode(errors='replace').strip()[:200]}")
+    for line in r.stdout.decode().splitlines():
+        parts = line.split()
+        if len(parts) != 3 or not parts[2].isdigit():
+            raise NotEvaluable(f"git cat-file could not size a blob ({line[:80]})")
+        known[parts[0]] = int(parts[2])
+    return known
+
+
 def _tree(root: Path, c: str) -> list:
     """(path, blob sha, is symlink) for every file in commit ``c``."""
     entries = []
@@ -360,7 +416,9 @@ def scan_history(root: Path, terms: Terms, max_bytes: int = MAX_BYTES,
     if not commits and rev_range is None:
         raise NotEvaluable("no commits to judge")
     res = Result(commits=len(commits), scope="range" if rev_range else "history")
-    seen: set = set()
+    seen_content: set = set()
+    seen_class: set = set()
+    sizes: dict = {}
     for c in commits:
         who, _, msg = _git(root, "log", "-1", "--format=%an <%ae>%n%cn <%ce>%x00%B",
                            c).decode("utf-8", errors="replace").partition("\0")
@@ -371,15 +429,28 @@ def scan_history(root: Path, terms: Terms, max_bytes: int = MAX_BYTES,
         _scan_text(f"commit {c[:12]} message", msg, terms, ".msg", res, commit=c)
         entries = _changed(root, c) if rev_range else _tree(root, c)
         synthetic = set()
-        for path, sha, _link in entries:
-            if PurePosixPath(path).name == SYNTHETIC_MARKER:
+        for path, sha, link in entries:
+            # a symlink never declares anything: its blob is only the target path (as in a tree scan)
+            if not link and PurePosixPath(path).name == SYNTHETIC_MARKER:
                 if _declares_synthetic(_git(root, "cat-file", "blob", sha).decode(errors="replace")):
                     synthetic.add(str(PurePosixPath(path).parent))
+        fresh = [sha for path, sha, link in entries if (path, sha) not in seen_content and not link]
+        sizes = _sizes(root, fresh, sizes)
         for path, sha, link in entries:
             key = (path, sha)
-            if key in seen:
+            # the class of a state file depends on the markers beside it in THIS commit, so it
+            # is judged again when they differ; the content is read once
+            under = any(path.startswith(d + "/") for d in synthetic)
+            if key in seen_content:
+                if (path, sha, under) not in seen_class:
+                    seen_class.add((path, sha, under))
+                    _judge_blob(path, b"", terms, synthetic, res, max_bytes,
+                                where=f"{path} @ {c[:12]}", link=link, commit=c, content=False)
                 continue
-            seen.add(key)
+            seen_content.add(key)
+            seen_class.add((path, sha, under))
+            if not link and sizes.get(sha, 0) > max_bytes:
+                raise NotEvaluable(_too_big(f"{shown_path(path)} @ {c[:12]}", sizes[sha], max_bytes))
             data = _git(root, "cat-file", "blob", sha)
             _judge_blob(path, data, terms, synthetic, res, max_bytes,
                         where=f"{path} @ {c[:12]}", link=link, commit=c)

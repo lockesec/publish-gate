@@ -1,10 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-06)
 
+Exit codes and verdicts change (a minor release): some files that read CLEAN before now read
+FINDINGS or NOT EVALUABLE.
+
+- **Bad patterns and internal errors exit 2 (NOT EVALUABLE).** An `--internal-id` with inline flags
+  such as `(?i)` crashed; any pattern that does not compile, or any internal error, now exits 2 with
+  the cause, never 1 or a traceback.
+- **Wide text is scanned.** UTF-16 and UTF-32 text without a byte-order mark is decoded and scanned; a
+  text file with a stray NUL byte is still scanned for secrets. A file over `--max-bytes` is reported
+  before the binary check, so a large file reads NOT EVALUABLE instead of being skipped as binary. Truly
+  binary files stay skipped and are counted on the summary line.
+- **More assigned-secret forms:** camelCase names, and string prefixes, triple quotes and backticks in
+  the languages where those are string literals (not in Markdown prose).
+- **Placeholders are judged on the whole value** (`$NAME`, `${NAME}`, `<NAME>`, `{{ name }}`,
+  `%NAME%`), so a real value that merely starts with `$`, `<`, `{` or `%` is flagged.
+- **History scans:** a `SYNTHETIC-DATA` marker that is a symlink is ignored, a file is judged again
+  once its marker is removed, and blob sizes are read before their content.
+- **Self-test:** one seed per secret detector (turning either off fails the self-test), and a second
+  pass in a real git repository (tracked, untracked and ignored files).
+- The summary line's shape and the exit codes are pinned by tests.
 - A private name of several words is found when a line wrap splits it (`Example` at the end of one
   line, `Industries` at the start of the next). It is reported once, on the first line. Any joining on
   one line (space, tab, hyphen, underscore, dot) was already found.
+- The repository carries a `.publish-gate-allow` file naming the project's own tool term, so its
+  release checks read CLEAN without excusing anything else.
 
 ## 0.1.1 (2026-11-09)
 

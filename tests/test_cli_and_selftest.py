@@ -89,7 +89,7 @@ def test_json_output_never_contains_a_secret(tmp_path, capsys):
 
 def test_usage_errors_exit_64(capsys, tmp_path):
     assert run([], capsys)[0] == 64
-    assert run([str(tmp_path), "--no-denylist", "--internal-id", "("], capsys)[0] == 64
+    assert run([str(tmp_path), "--no-denylist", "--internal-id", "("], capsys)[0] == 2   # a bad pattern could not look
 
 
 def test_a_path_that_is_not_a_directory_is_not_evaluable(tmp_path, capsys):

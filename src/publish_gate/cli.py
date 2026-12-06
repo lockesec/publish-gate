@@ -127,7 +127,8 @@ def _terms(a) -> tuple:
     try:
         idp = re.compile(a.internal_id) if a.internal_id else None
     except re.error as e:
-        raise ValueError(f"--internal-id is not a valid pattern: {e}") from e
+        raise scan.NotEvaluable(f"--internal-id is not a valid pattern ({e}); the ids cannot be "
+                                "checked") from e
     return Terms(block, review, idp), note
 
 
@@ -145,37 +146,47 @@ def main(argv=None) -> int:
         print("publish-gate: error: --range needs --history", file=sys.stderr)
         return EXIT_USAGE
     try:
-        terms, note = _terms(a)
-        st = selftest.run(terms, history=a.history, ranged=a.range is not None)
-        if a.self_test:
-            print(f"self-test: all {st['classes']} classes seen"
-                  + (" (history mode)" if a.history else ""))
-            return EXIT_CLEAN
-        if not a.path.is_dir():
-            raise scan.NotEvaluable(f"{a.path} is not a directory")
-        dl = _denylist_path(a)
-        if not a.no_denylist and _inside(dl, a.path):
-            raise scan.NotEvaluable(f"the denylist {dl} is inside the tree being published, so "
-                                    "the private names it lists would be published with it; "
-                                    "keep it outside the repository")
-        allow, refused = _allowed_terms(a, terms)
-        if allow:
-            terms = Terms(terms.block, [t for t in terms.review if t.lower() not in allow],
-                          terms.internal_id)
-        rng = shlex.split(a.range) if a.range is not None else None
-        res = (scan.scan_history(a.path, terms, a.max_bytes, rng) if a.history
-               else scan.scan_tree(a.path, terms, a.max_bytes))
+        return _run(a)
     except ValueError as e:
         print(f"publish-gate: error: {e}", file=sys.stderr)
         return EXIT_USAGE
     except scan.NotEvaluable as e:
-        why = redact(str(e))                  # a NOT EVALUABLE reason can name a file
-        print(f"NOT EVALUABLE: {why}. This is not a pass.", file=sys.stderr)
-        if a.format == "json":
-            print(json.dumps({"verdict": "not-evaluable", "reason": why}, indent=1))
-        elif a.format == "sarif":
-            print(json.dumps(sarif.document([], ok=False, reason=why), indent=1))
-        return EXIT_NOT_EVALUABLE
+        return _not_evaluable(a, str(e))
+    except Exception as e:     # a crash is a run that did not look, never a finding
+        return _not_evaluable(a, f"internal error ({e.__class__.__name__}: {e})")
+
+
+def _not_evaluable(a, reason: str) -> int:
+    why = redact(reason)                      # a NOT EVALUABLE reason can name a file
+    print(f"NOT EVALUABLE: {why}. This is not a pass.", file=sys.stderr)
+    if a.format == "json":
+        print(json.dumps({"verdict": "not-evaluable", "reason": why}, indent=1))
+    elif a.format == "sarif":
+        print(json.dumps(sarif.document([], ok=False, reason=why), indent=1))
+    return EXIT_NOT_EVALUABLE
+
+
+def _run(a) -> int:
+    terms, note = _terms(a)
+    st = selftest.run(terms, history=a.history, ranged=a.range is not None)
+    if a.self_test:
+        print(f"self-test: all {st['classes']} classes seen"
+              + (" (history mode)" if a.history else ""))
+        return EXIT_CLEAN
+    if not a.path.is_dir():
+        raise scan.NotEvaluable(f"{a.path} is not a directory")
+    dl = _denylist_path(a)
+    if not a.no_denylist and _inside(dl, a.path):
+        raise scan.NotEvaluable(f"the denylist {dl} is inside the tree being published, so "
+                                "the private names it lists would be published with it; "
+                                "keep it outside the repository")
+    allow, refused = _allowed_terms(a, terms)
+    if allow:
+        terms = Terms(terms.block, [t for t in terms.review if t.lower() not in allow],
+                      terms.internal_id)
+    rng = shlex.split(a.range) if a.range is not None else None
+    res = (scan.scan_history(a.path, terms, a.max_bytes, rng) if a.history
+           else scan.scan_tree(a.path, terms, a.max_bytes))
     code = scan.verdict(res, a.accept_review)
     blocks = sum(1 for f in res.findings if f.severity == BLOCK)
     reviews = len(res.findings) - blocks

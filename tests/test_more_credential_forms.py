@@ -183,3 +183,88 @@ def test_a_line_of_bare_template_openers_stays_fast(opener):
 
 def test_a_function_call_after_bearer_is_not_a_token():
     assert "secret" not in classes(B + "getAccessTokenForService()")
+
+
+V = "Zq8Lm3Xv9Tn2"        # a value that is neither a placeholder nor any token shape
+
+
+@pytest.mark.parametrize("line,suffix", [
+    ('dbPassword = "' + V + '"', ".js"),
+    ('const dbPassword = "' + V + '";', ".ts"),
+    ('dbPassword=' + V, ".env"),
+    ('clientSecret: "' + V + '"', ".yaml"),
+    ('myApiKey = "' + V + '"', ".py"),
+    ('authToken = "' + V + '"', ".java"),
+    ('password = b"' + V + '"', ".py"),
+    ("password = r'" + V + "'", ".py"),
+    ('password = f"' + V + '"', ".py"),
+    ('password = u"' + V + '"', ".py"),
+    ('password = rb"' + V + '"', ".py"),
+    ('password = """' + V + '"""', ".py"),
+    ("password = '''" + V + "'''", ".py"),
+    ('const password = `' + V + '`', ".js"),
+    ('password = `' + V + '`', ".go"),
+    ('password = "' + "$" + "ecretPa55word!" + '"', ".py"),
+    ('password = "<' + V + '>"', ".py"),
+    ('password = "{' + V + '}"', ".py"),
+    ('password: "%' + V + '"', ".yaml"),
+    ('password = x' + 'xxxxx' + V, ".txt"),
+    ('password = your_' + V, ".txt"),
+])
+def test_more_forms_of_an_assigned_secret_are_caught(line, suffix):
+    assert "secret" in classes(line, suffix), line
+    assert V not in c.redact(line)
+
+
+@pytest.mark.parametrize("line,suffix", [
+    ("password = getpass()", ".py"),
+    ("password = getpass.getpass()", ".py"),
+    ('apiKey = os.environ["X"]', ".py"),
+    ('apiKey = os.environ["X"]', ".txt"),
+    ('apiKey = process.env.API_KEY', ".js"),
+    ('dbPassword = os.getenv("DB_PASSWORD")', ".py"),
+    ('dbPassword = System.getenv("DB_PASSWORD");', ".java"),
+    ('password = "$PASSWORD"', ".py"),
+    ('password = "$db_password"', ".py"),
+    ('password = "${DB_PASSWORD}"', ".yaml"),
+    ('password = "${DB_PASSWORD:-changeme}"', ".yaml"),
+    ('password: "{{ vault_db_password }}"', ".yaml"),
+    ('password: "%(password)s"', ".ini"),
+    ('password: "%PASSWORD%"', ".yaml"),
+    ('password = "<PASSWORD>"', ".py"),
+    ('password = "<your password>"', ".py"),
+    ('password = "{password}"', ".py"),
+    ('password = f"{password}"', ".py"),
+    ('password = "xxxxxxxx"', ".py"),
+    ('password = "your_password_here"', ".py"),
+    ('password = "your-db-password"', ".py"),
+    ('password = "changeme"', ".py"),
+    ('password = """changeme"""', ".py"),
+    ('const password = `${DB_PASSWORD}`', ".js"),
+    ('password = "$HOME/pass"', ".py"),
+    ('apiKey = ""', ".js"),
+])
+def test_the_benign_forms_stay_clean(line, suffix):
+    assert "secret" not in classes(line, suffix), line
+
+
+def test_a_dollar_that_is_part_of_a_longer_value_is_a_value():
+    for v in ('"' + "$" + 'ecretPa55word!"', '"' + "$" + 'ecretPa55"', '"%Zq8Lm3Xv9Tn2"', '"<Zq8Lm3Xv9Tn2"', '"{Zq8Lm3Xv9Tn2"'):
+        assert "secret" in classes("password = " + v, ".py"), v
+
+
+@pytest.mark.parametrize("line", [
+    "- these were not read: `DB_PASSWORD=`-style names, a private host in a URL or as `/32`, a home",
+    "set `API_KEY=` first, then run it as `token = value` in a shell",
+])
+def test_backticks_in_prose_are_formatting_not_literals(line):
+    for suffix in (".md", ".rst", ".txt", ""):
+        assert "secret" not in classes(line, suffix), (line, suffix)
+
+
+@pytest.mark.parametrize("line", ['password = """' + V + '"""', "password = b'" + V + "'",
+                                  'password = f"' + V + '"'])
+def test_triple_quotes_and_prefixes_are_literals_only_where_the_language_has_them(line):
+    assert "secret" in classes(line, ".py")
+    for suffix in (".md", ".txt", ".ini", ".sh"):
+        assert "secret" not in classes(line, suffix), (line, suffix)

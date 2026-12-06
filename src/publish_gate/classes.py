@@ -41,9 +41,16 @@ SECRET_PATTERNS = [
     re.compile(r"\bglc_[A-Za-z0-9+/_-]{32,}"),                   # Grafana Cloud
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # JWT
 ]
-ASSIGNED_SECRET = re.compile(
-    r"(?i)(?:\b|(?<=_))(?:api[_-]?key|secret[_-]?key[_-]?base|secret[_-]?key|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|token|"
-    r"private[_-]?key|passphrase|passwd|password|pwd|pass|secret)\b[\"']?\s*[:=]\s*(?:([\"'])((?:(?!\1).){6,})\1|([^\s\"'#,;]{6,}))")
+#: A name starts at a word edge, after an underscore, or at a camelCase hump (`dbPassword`). A value
+#: is a quoted literal (with a b/r/f/u prefix, triple quotes or backticks) or a bare word.
+_ASSIGNED_HEAD = (
+    r"(?i)(?:\b|(?<=_)|(?-i:(?<=[a-z0-9])(?=[A-Z])))(?:api[_-]?key|secret[_-]?key[_-]?base|secret[_-]?key|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|token|"
+    r"private[_-]?key|passphrase|passwd|password|pwd|pass|secret)\b[\"']?\s*[:=]\s*(?:[brfuBRFU]{1,2}(?=[\"'`]))?")
+_ASSIGNED_VALUE = r"(?:(%s)((?:(?!\1).){6,})\1|([^\s\"'#,;]{6,}))"
+ASSIGNED_SECRET = re.compile(_ASSIGNED_HEAD + _ASSIGNED_VALUE % r"\"\"\"|\'\'\'|[\"'`]")
+#: The same without the backtick as a quote: where a backtick is no string literal (prose, shell)
+#: a value that starts with one is read as a bare word, as it always was.
+_ASSIGNED_NO_BACKTICK = re.compile(_ASSIGNED_HEAD + _ASSIGNED_VALUE % r"\"\"\"|\'\'\'|[\"']")
 #: Any value of 8 or more counts; under a password's own names, 6 or more. A name such as `pwd` is
 #: also the shell's working directory, so a path there is not a value.
 _SHORT_OK = re.compile(r"(?i)^(?:passwd|password|pwd|pass)\b")
@@ -57,6 +64,25 @@ _EXPORT = re.compile(r"(?:^|[\s;])export\s+$")
 #: with no space or slash counts; under a non-password name it must mix letters with a digit or symbol,
 #: so `#define TOKEN_HEADER "Authorization"` stays quiet.
 _DEFINE = re.compile(r"(?i)^\s*#\s*define\s+(\w*?(?:passw(?:or)?d|passphrase|secret|api_?key|token)\w*)\s+\"([^\"\s/\\]{6,})\"")
+
+
+#: Where each string form is a literal. Elsewhere a backtick is code formatting in prose or a
+#: command substitution in shell (read as a bare word), and a leading b/r/f/u is just a letter.
+_BACKTICK_LITERAL = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".kt", ".kts",
+                               ".scala"})
+_TRIPLE_QUOTE_LITERAL = frozenset({".py", ".pyi", ".pyx", ".kt", ".kts", ".scala", ".java", ".swift",
+                                   ".groovy", ".toml"})
+_PREFIX_LITERAL = frozenset({".py", ".pyi", ".pyx", ".rs"})
+
+
+def _literal_form_ok(line: str, m: "re.Match", suffix: str) -> bool:
+    quote = m.group(1)
+    if len(quote) == 3 and suffix not in _TRIPLE_QUOTE_LITERAL:
+        return False
+    before = line[:m.start(2) - len(quote)]
+    if re.search(r"[:=]\s*[brfuBRFU]{1,2}$", before) and suffix not in _PREFIX_LITERAL:
+        return False
+    return True
 
 
 def _prefixed(line: str, at: int) -> bool:
@@ -146,9 +172,23 @@ def redact(text: "str | None") -> "str | None":
 
 #: A placeholder WORD is a whole word: `test`, `test_pw`, `test123` are placeholders, but
 #: `testing_R3al!Pass` or `nullPointerAuth9` are real values that merely start with one.
-_PLACEHOLDER = re.compile(r"(?i)^(?:\$\{?|<|\{|%|x{6,}|\*{4,}|your[_-]|os\.environ|getenv|"
+_PLACEHOLDER = re.compile(r"(?i)^(?:os\.environ|getenv|"
                           r"(?:changeme|example|placeholder|redacted|dummy|test|none|null|true|false)"
                           r"(?![a-z]))")
+#: Shapes that are a placeholder only when they are the WHOLE value: a variable or template
+#: (`$NAME`, `${NAME}`, `<NAME>`, `{{ name }}`, `%NAME%`), a run of x or stars, `your_password`,
+#: an environment lookup, a path under a variable. A value that merely STARTS with one of the
+#: openers (`$ecretPa55word!`, `<Zq8Lm3`) is a value.
+_WHOLE_PLACEHOLDER = re.compile(
+    r"(?i:your[_-][a-z_-]+)|(?i:(?:[\w.]*\.)?(?:getenv|environ)[\[(.\w]*)|"
+    r"\$\{?[A-Za-z_]\w*\}?/[\w./-]+|\$\{[A-Za-z_][\w:.+=?-]*\}")
+
+
+def _is_placeholder(value: str) -> bool:
+    if _PLACEHOLDER.match(value) or _DOC_SHAPE.fullmatch(value) or _WHOLE_PLACEHOLDER.fullmatch(value):
+        return True
+    rest = _TEMPLATE.sub("", value)
+    return rest != value and len(rest) < _TEMPLATE_LITERAL_FLOOR   # templates, little else
 #: In source code a secret is a quoted literal; an unquoted value there is a name or a call
 #: (`password = get_secret()`). In config and env files an unquoted value is the value.
 _CALL = re.compile(r"^[A-Za-z_][\w.]*\(")
@@ -326,6 +366,10 @@ def scan_line(line: str, terms: Terms, suffix: str = "", excused: "list | None" 
     for a, b in _context_spans(line):
         hit("secret", line[a:b], (a, b))
     for s in ASSIGNED_SECRET.finditer(line):
+        if s.group(1) == "`" and suffix not in _BACKTICK_LITERAL:
+            s = _ASSIGNED_NO_BACKTICK.match(line, s.start())
+            if s is None:
+                continue
         value = s.group(2) if s.group(2) is not None else s.group(3)
         if len(value) < 8 and not _SHORT_OK.match(s.group(0)):
             continue
@@ -343,16 +387,18 @@ def scan_line(line: str, terms: Terms, suffix: str = "", excused: "list | None" 
         if s.group(2) is not None and re.search(r"\s", value) and not (
                 s.group(0).lower().startswith("pass") and re.fullmatch(r"[\w .,!?@#$%&*-]+", value)):
             continue                  # code between two quotes is not a value: "password=" + word) == {"x"}
+        if s.group(2) is not None and not _literal_form_ok(line, s, suffix):
+            continue                  # a triple quote or string prefix that is not a literal here
         if s.group(2) is None:
             if suffix in _SHELL_SUFFIXES:
                 if value.startswith(("$", "`")):
                     continue              # an expansion, not a literal
             elif (suffix in _CODE_SUFFIXES and suffix not in _NAMES_ARE_BARE) or _CALL.match(value):
                 continue                  # a name or a call, not a literal
-        if not _PLACEHOLDER.match(value):
+        if not _is_placeholder(value):
             hit("secret", value, s.span(2) if s.group(2) is not None else s.span(3))
     d = _DEFINE.match(line)
-    if d and not _PLACEHOLDER.match(d.group(2)) and (
+    if d and not _is_placeholder(d.group(2)) and (
             re.search(r"(?i)passw(?:or)?d|passphrase", d.group(1))
             or (len(d.group(2)) >= 8 and _CREDENTIAL_SHAPED.search(d.group(2)))):
         hit("secret", d.group(2), d.span(2))
